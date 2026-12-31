@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src https://api.github.com; base-uri 'none'; form-action 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; form-action 'none'">
 <meta name="robots" content="noindex">
 <title>Budget</title>
 <style>
@@ -88,16 +88,12 @@
 </style>
 </head>
 <body>
-<section id="lock" class="card">
+<section id="lock" class="card" hidden>
   <form id="lockForm">
-    <h2 id="lockTitle">Unlock budget</h2>
-    <p class="sub muted" id="lockHelp"></p>
-    <label id="tokenRow">GitHub access token<input id="lockToken" type="password" autocomplete="off"></label>
+    <h2>Unlock budget</h2>
     <label>Password<input id="lockPass" type="password" autocomplete="current-password" required></label>
-    <label id="pass2Row">Repeat password<input id="lockPass2" type="password" autocomplete="new-password"></label>
     <p class="sub warn" id="lockMsg" role="alert"></p>
-    <div class="toolbar"><button class="primary" id="lockBtn">Unlock</button>
-      <button type="button" class="link" id="forget">Set up this device again</button></div>
+    <div class="toolbar"><button class="primary" id="lockBtn">Unlock</button></div>
   </form>
 </section>
 <main id="app" hidden>
@@ -181,11 +177,9 @@
 
 <script>
 /*
- * Storage: data.json in a private GitHub repo, through the GitHub API. Every save is a commit.
- * The access token is kept in this browser only, encrypted with the password.
+ * Storage: a Cloudflare D1 database, through /api/budget. Every save keeps the previous version.
+ * Signing in sets a session cookie that this script can't read.
  */
-const API = 'https://api.github.com/repos/jam9ed/house-budget-data/contents/data.json';
-const KEY = 'house-budget-token-v1';
 const DEFAULT_NAME = 'Budget';
 
 const $ = id => document.getElementById(id);
@@ -202,38 +196,17 @@ function setStatus(text, warn = false) { $('status').textContent = text; $('stat
 
 const valid = s => s && Array.isArray(s.categories) && Array.isArray(s.expenses);
 
-// ---------- token, encrypted with the password ----------
-const b64 = bytes => { let s = ''; for (const b of new Uint8Array(bytes)) s += String.fromCharCode(b); return btoa(s); };
-const unb64 = s => Uint8Array.from(atob(s.replace(/\s/g, '')), c => c.charCodeAt(0));
-let token = null;
-
-async function keyFrom(password, salt) {
-  const base = await crypto.subtle.importKey('raw', new TextEncoder().encode(password), 'PBKDF2', false, ['deriveKey']);
-  return crypto.subtle.deriveKey({ name: 'PBKDF2', hash: 'SHA-256', salt, iterations: 600000 },
-    base, { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
-}
-async function sealToken(plain, password) {
-  const salt = crypto.getRandomValues(new Uint8Array(16)), iv = crypto.getRandomValues(new Uint8Array(12));
-  const data = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, await keyFrom(password, salt), new TextEncoder().encode(plain));
-  localStorage.setItem(KEY, JSON.stringify({ salt: b64(salt), iv: b64(iv), data: b64(data) }));
-}
-async function openToken(password) {
-  const s = JSON.parse(localStorage.getItem(KEY));
-  return new TextDecoder().decode(await crypto.subtle.decrypt(
-    { name: 'AES-GCM', iv: unb64(s.iv) }, await keyFrom(password, unb64(s.salt)), unb64(s.data)));
-}
-
 // ---------- load / save ----------
-let sha = null, dirty = false, inflight = false, conflict = false, saveTimer;
-const github = (options = {}) => fetch(API, { cache: 'no-store', ...options,
-  headers: { Accept: 'application/vnd.github+json', Authorization: 'Bearer ' + token } });
+let version = 0, signedIn = false, dirty = false, inflight = false, conflict = false, saveTimer;
+const api = (path, method = 'GET', body) => fetch('/api/' + path, { method, cache: 'no-store',
+  ...(body && { headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }) });
 
 function save() {
   dirty = true;
   if (conflict) return showConflict();
   setStatus('Saving…');
   clearTimeout(saveTimer);
-  saveTimer = setTimeout(flush, 1200);   // group quick edits into one commit
+  saveTimer = setTimeout(flush, 1200);   // group quick edits into one save
 }
 function showConflict() {
   setStatus('Not saved: the budget was changed on another device. Export a backup to keep your edits, then reload.', true);
@@ -245,17 +218,15 @@ async function flush() {
   while (dirty) {
     dirty = false;
     try {
-      const r = await github({ method: 'PUT', body: JSON.stringify({
-        message: 'Update budget', sha, content: b64(new TextEncoder().encode(JSON.stringify(state, null, 2))) }) });
+      const r = await api('budget', 'PUT', { version, state });
       if (r.status === 409) { dirty = conflict = true; showConflict(); break; }
+      if (r.status === 401) { dirty = true; showLock('You were signed out. Enter the password to save your last change.'); break; }
       if (!r.ok) throw new Error(r.status);
-      sha = (await r.json()).content.sha;
-      if (!dirty) setStatus('Saved to GitHub');
+      version = (await r.json()).version;
+      if (!dirty) setStatus('Saved');
     } catch (e) {
       dirty = true;
-      setStatus(['401', '403', '404'].includes(e.message)
-        ? 'Not saved: GitHub refused the access token. Export a backup, then reload and set up this device again.'
-        : 'Not saved yet: couldn\'t reach GitHub. It will retry on your next change or when you return to this tab.', true);
+      setStatus('Not saved yet: couldn\'t reach the server. It will retry on your next change or when you return to this tab.', true);
       break;
     }
   }
@@ -263,15 +234,14 @@ async function flush() {
 }
 
 async function load() {
-  const r = await github();
+  const r = await api('budget');
   if (!r.ok) throw new Error(r.status);
-  const file = await r.json();
-  const s = JSON.parse(new TextDecoder().decode(unb64(file.content)));
+  const { version, state: s } = await r.json();
   if (!valid(s)) throw new Error('invalid');
-  return { s, sha: file.sha };
+  return { s, version };
 }
 function adopt(loaded) {
-  state = loaded.s; sha = loaded.sha;
+  state = loaded.s; version = loaded.version;
   state.categories.sort(byOrder);
   render();
 }
@@ -279,8 +249,8 @@ function adopt(loaded) {
 const busy = () => dirty || inflight || conflict || editingId ||
   document.activeElement?.closest('#catBody, #expenseForm, #projectName');
 async function refreshFromServer() {
-  if (!token || loading || busy()) return;
-  try { const l = await load(); if (!busy() && l.sha !== sha) adopt(l); } catch {}
+  if (!signedIn || loading || busy()) return;
+  try { const l = await load(); if (!busy() && l.version !== version) adopt(l); } catch {}
 }
 addEventListener('beforeunload', e => { if (dirty || inflight) e.preventDefault(); });
 
@@ -487,46 +457,34 @@ $('importFile').addEventListener('change', async () => {
 });
 
 // ---------- unlock ----------
-function showLock() {
-  const setup = !localStorage.getItem(KEY);
-  $('lockTitle').textContent = setup ? 'Set up this device' : 'Unlock budget';
-  $('lockHelp').textContent = setup ? 'Paste the access token once and choose a password for this device. After that you only need the password.' : '';
-  $('tokenRow').hidden = $('pass2Row').hidden = !setup;
-  $('forget').hidden = setup;
-  $('lockBtn').textContent = setup ? 'Save and open' : 'Unlock';
-  $('lockForm').reset();
-  $(setup ? 'lockToken' : 'lockPass').focus();
+function showLock(message = '') {
+  signedIn = false;
+  $('lockMsg').textContent = message;
+  $('lock').hidden = false; $('app').hidden = true;
+  $('lockPass').focus();
 }
-$('forget').addEventListener('click', () => { localStorage.removeItem(KEY); $('lockMsg').textContent = ''; showLock(); });
+function open(loaded) {
+  signedIn = true; loading = false;
+  $('lockForm').reset();
+  $('lock').hidden = true; $('app').hidden = false;
+  if (loaded) { resetForm(); adopt(loaded); setStatus('Saved'); } else flush();
+}
 $('lockForm').addEventListener('submit', async ev => {
   ev.preventDefault();
-  const setup = !localStorage.getItem(KEY), pass = $('lockPass').value;
   const fail = m => { $('lockMsg').textContent = m; };
   fail('');
-  if (setup) {
-    if (!$('lockToken').value.trim()) return fail('Paste the access token.');
-    if (pass.length < 10) return fail('Use at least 10 characters.');
-    if (pass !== $('lockPass2').value) return fail('The passwords don\'t match.');
-  }
   $('lockBtn').disabled = true;
   try {
-    if (setup) token = $('lockToken').value.trim();
-    else try { token = await openToken(pass); } catch { return fail('Wrong password.'); }
-    let loaded;
-    try { loaded = await load(); } catch (e) {
-      token = null;
-      return fail(['401', '403', '404'].includes(e.message)
-        ? 'GitHub refused this token. It may have expired or lack access to the data repo.'
-        : e.message === 'invalid' ? 'The saved budget file isn\'t valid.' : 'Couldn\'t load the budget from GitHub. Check your connection.');
-    }
-    if (setup) await sealToken(token, pass);
-    loading = false;
-    $('lockForm').reset();
-    $('lock').hidden = true; $('app').hidden = false;
-    resetForm(); adopt(loaded); setStatus('Saved to GitHub');
-  } finally { $('lockBtn').disabled = false; }
+    const r = await api('login', 'POST', { password: $('lockPass').value });
+    if (r.status === 401) return fail('Wrong password.');
+    if (r.status === 429) return fail('Too many attempts. Wait 15 minutes, then try again.');
+    if (r.status === 503) return fail('No password has been set up on the server yet.');
+    if (!r.ok) throw new Error(r.status);
+    open(dirty ? null : await load());   // unsaved edits: keep them and save, don't reload over them
+  } catch { fail('Couldn\'t load the budget. Check your connection and try again.'); }
+  finally { $('lockBtn').disabled = false; }
 });
-showLock();
+load().then(open, e => showLock(e.message === '401' ? '' : 'Couldn\'t load the budget. Check your connection and try again.'));
 </script>
 </body>
 </html>

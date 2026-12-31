@@ -1,0 +1,8 @@
+name = "house-budget"
+compatibility_date = "2026-12-01"
+pages_build_output_dir = "./public"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "house_database"
+database_id = "2940c12b-8ca7-438a-a34d-57a9cb979bf6"
