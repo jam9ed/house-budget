@@ -1,4 +1,4 @@
-import { configured, json, passwordMatches, sessionCookie } from '../_auth.js';
+import { setupProblem, json, passwordMatches, sessionCookie } from '../_auth.js';
 
 const WINDOW = 15 * 60, PER_IP = 10, TOTAL = 200;
 
@@ -13,7 +13,8 @@ function client(request) {
 }
 
 export async function onRequestPost({ request, env }) {
-  if (!configured(env)) return json({ error: 'not-configured' }, 503);
+  const problem = setupProblem(env);
+  if (problem) return json({ error: problem }, 503);
   let password;
   try { ({ password } = await request.json()); } catch {}
   if (typeof password !== 'string' || password.length > 1000) return json({ error: 'bad-request' }, 400);

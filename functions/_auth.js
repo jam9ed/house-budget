@@ -8,7 +8,13 @@ export const json = (body, status = 200, headers = {}) =>
   new Response(JSON.stringify(body), { status, headers: {
     'Content-Type': 'application/json', 'Cache-Control': 'no-store', ...headers } });
 
-export const configured = env => typeof env.BUDGET_PASSWORD === 'string' && env.BUDGET_PASSWORD.length >= 12;
+// Why sign-in can't work yet, or null if the password secret is usable.
+export function setupProblem(env) {
+  const p = env.BUDGET_PASSWORD;
+  if (typeof p === 'string' && p) return p.length >= 12 ? null : 'password-too-short';
+  return Object.keys(env).some(k => k !== 'BUDGET_PASSWORD' && /budget|passw/i.test(k)) ? 'password-misnamed' : 'password-missing';
+}
+export const configured = env => setupProblem(env) === null;
 
 const hmacKey = secret => crypto.subtle.importKey('raw', enc.encode(secret),
   { name: 'HMAC', hash: 'SHA-256' }, false, ['sign', 'verify']);
