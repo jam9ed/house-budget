@@ -1,13 +1,15 @@
 import { json, signedIn } from '../_auth.js';
 
-const valid = s => s && typeof s === 'object' && Array.isArray(s.categories) && Array.isArray(s.expenses);
+// "expenses" is the older format; the page upgrades it when it loads.
+const valid = s => s && typeof s === 'object' && Array.isArray(s.categories) &&
+  (['quotes', 'mods', 'payments'].every(k => Array.isArray(s[k])) || Array.isArray(s.expenses));
 const guard = async ({ request, env, next }) =>
   await signedIn(request, env) ? next() : json({ error: 'signed-out' }, 401);
 
 async function get({ env }) {
   const row = await env.DB.prepare('SELECT version, data FROM budget_versions ORDER BY version DESC LIMIT 1').first();
   return row ? json({ version: row.version, state: JSON.parse(row.data) })
-             : json({ version: 0, state: { name: 'Budget', categories: [], expenses: [] } });
+             : json({ version: 0, state: { name: 'Budget', categories: [], quotes: [], mods: [], payments: [] } });
 }
 
 async function put({ request, env }) {
